@@ -1,0 +1,10 @@
+# Environment-specific configuration (contains server IP / local paths)
+config/settings.py
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime logs (generated at execution time, not source)
+logs/

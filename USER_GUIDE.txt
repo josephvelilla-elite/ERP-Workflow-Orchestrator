@@ -1,0 +1,506 @@
+================================================================================
+  ERP CONVERSION ORCHESTRATOR — USER GUIDE
+  Hacienda ERP | Workflow Automation
+================================================================================
+
+  Version : 1.0
+  Database: Hacienda_ERP  (Server: 10.0.151.32)
+  Platform: Windows (run via run.bat)
+
+================================================================================
+  TABLE OF CONTENTS
+================================================================================
+
+  1.  Overview
+  2.  Requirements & Setup
+  3.  How to Launch
+  4.  Understanding Mocks and Stages
+  5.  Main Menu
+  6.  S02 — Load Staging Files
+  7.  S04 — Conversion Workflow
+        7a. Sub-Menu
+        7b. Phase 1 — Pre-Execution Checks
+        7c. Phase 2 — SQL File Existence
+        7d. Phase 3 — Mock Reference Analysis
+        7e. Phase 4 — Execute-Once Guard
+        7f. Phase 5 — Execution Plan Review
+        7g. Phase 6 — Executing Workflow Steps
+        7h. Reset Workflow Status
+  8.  Notification Center & Live Activity
+  9.  Log Files
+  10. Configuration Files
+  11. Adding a New Module
+  12. Troubleshooting
+
+================================================================================
+  1. OVERVIEW
+================================================================================
+
+  The ERP Conversion Orchestrator is a terminal-based automation tool that
+  drives the full ERP data conversion workflow for Hacienda ERP. It replaces
+  manual execution of SQL scripts and import programs by:
+
+    - Loading source CSV files into staging tables (S02)
+    - Running the full SQL conversion workflow in the correct order (S04)
+    - Tracking execution status per step in the database
+    - Detecting and resolving mock/stage mismatches in SQL files
+    - Logging execution times and summaries to disk
+
+================================================================================
+  2. REQUIREMENTS & SETUP
+================================================================================
+
+  Before running the program, verify:
+
+    a) Python 3.8 or later is installed and on the system PATH.
+
+    b) Required Python packages are installed:
+         pip install pyodbc colorama
+
+    c) The HCM Functions library is present at:
+         D:\Hacienda ERP Import Programs\Functions
+
+    d) The database server is reachable:
+         Server   : 10.0.151.32
+         Database : Hacienda_ERP
+         Auth     : Windows Trusted Connection (no username/password required)
+
+    e) The STAGE table exists in Hacienda_ERP with columns:
+         STAGE, PrevMock, FILELOCATION_*
+
+    f) A SETUP_CONVERSION_PLAN_{stage} table exists for the target mock,
+       populated with the module's file load and conversion plan.
+
+================================================================================
+  3. HOW TO LAUNCH
+================================================================================
+
+  Double-click or run from a command prompt:
+
+    run.bat
+
+  This sets the working directory and starts main.py. The program:
+    1. Opens a persistent database connection (kept open for the entire session)
+    2. Calls AskMock() to determine the active mock/stage
+    3. Prompts you to select a module
+    4. Displays the main menu
+
+  To exit cleanly, always use [X] from the main menu so the DB connection
+  is properly closed.
+
+================================================================================
+  4. UNDERSTANDING MOCKS AND STAGES
+================================================================================
+
+  The concept of "mock" refers to a numbered conversion rehearsal cycle.
+  The stage value (e.g., MOCK13PRE, MOCK13, MOCK12) is used throughout
+  the system to:
+
+    - Name database tables (e.g., SETUP_CONVERSION_PLAN_MOCK13PRE)
+    - Locate source CSV files in the correct folder
+    - Resolve SQL script paths at runtime
+
+  STANDARD MOCK (e.g., MOCK13):
+    - Stage = MOCK13
+    - File search uses MOCK13 as the naming prefix
+    - All SQL scripts reference MOCK13
+
+  PRE MOCK (e.g., MOCK13PRE):
+    - Stage = MOCK13PRE (contains "PRE")
+    - File search uses the PREVIOUS mock (e.g., MOCK12) to find source files,
+      because PRE mock data files are named after the prior cycle
+    - All SQL scripts, table names, and DB operations use MOCK13PRE
+    - The header displays: [PRE -- import uses MOCK12]
+
+  CHANGING THE MOCK:
+    Select [M] from the main menu to re-run AskMock() and switch to a
+    different mock mid-session. The module selection will reset.
+
+================================================================================
+  5. MAIN MENU
+================================================================================
+
+  After launch and module selection, the main menu shows:
+
+    [1]  S02  Load Staging Files
+    [2]  S04  Conversion Workflow
+    [M]  Change Mock
+    [X]  Exit
+
+  The header box at the top always shows the active stage and module.
+  Completed step results appear in the NOTIFICATIONS section below the header.
+
+================================================================================
+  6. S02 — LOAD STAGING FILES
+================================================================================
+
+  PURPOSE:
+    Loads source CSV files into the staging tables defined in
+    SETUP_CONVERSION_PLAN_{stage} for the selected module.
+
+  PROCESS:
+
+    Step 1 — Pending Tables
+      The program queries SETUP_CONVERSION_PLAN_{stage} for rows where:
+        - Module = selected module
+        - LOAD_REQUIRED = 'Y'
+        - FileImportStatus is NULL or 'N'
+        - LOAD_ON_LAST_LOAD_TABLE <> 'N'
+        - Pillar <> 'Setup'
+      These are tables that have not yet been loaded.
+
+    Step 2 — Newer File Detection
+      For tables already marked as loaded (FileImportStatus = 'Y'), the
+      program compares the latest available file in the source folder against
+      the file recorded in LAST_LOAD_BY_TABLE_VW.Processed_File.
+      If a newer file exists, it is offered for reload.
+
+      You will see a selection list of tables with newer files. Enter the
+      numbers of tables you want to reload (comma-separated), or press ENTER
+      to skip all.
+
+    Step 3 — Parallel Worker Count
+      You are prompted for the number of parallel workers (default: 3).
+      Each worker opens its own database connection and loads one table at a time.
+      Increase workers to speed up loading; reduce if the server is under load.
+
+    Step 4 — Live Load Board
+      A live status table is displayed showing each table's load state:
+        QUEUED   — waiting for an available worker
+        ACTIVE   — currently being loaded
+        SUCCESS  — loaded and verified (row count > 0)
+        FAILED   — import program failed or table empty after load
+        SKIPPED  — source folder or file not found
+
+    Step 5 — Summary & Log
+      After all loads complete, a summary table is printed with file names,
+      row counts, statuses, and durations. A load log is written to:
+        logs\LoadTimeProcess\load_{module}_{stage}_{timestamp}.log
+
+  NOTES:
+    - Import program .log files are written to the logs\ folder.
+    - FileImportStatus is updated to 'Y' on success, 'N' on failure.
+    - If a file is not found, the table is skipped (not failed).
+    - PRE mock: file search uses the previous mock's naming prefix.
+
+================================================================================
+  7. S04 — CONVERSION WORKFLOW
+================================================================================
+
+  PURPOSE:
+    Executes the ordered sequence of SQL scripts that transform staging data
+    into the final conversion output views and tables.
+
+  -----------------------------------------------------------------------
+  7a. SUB-MENU
+  -----------------------------------------------------------------------
+
+    When you select [2] from the main menu, S04 shows its own sub-menu:
+
+      [1]  Run Workflow
+      [R]  Reset Execution Status
+      [X]  Back
+
+  -----------------------------------------------------------------------
+  7b. PHASE 1 — PRE-EXECUTION CHECKS
+  -----------------------------------------------------------------------
+
+    Before any SQL is executed, the program verifies that required source
+    tables and views exist and contain data.
+
+    Required items are configured in:
+      config\workflow_validations.py
+
+    Two types of checks:
+
+      TABLES — Must exist AND have at least 1 row (COUNT > 0).
+                Exception: tables with Pillar = 'Setup' only need to exist.
+                Additionally, all tables from SETUP_CONVERSION_PLAN_{stage}
+                where LOAD_REQUIRED = 'Y' are also verified.
+
+      VIEWS  — Existence check only (no row count required).
+
+    If any check fails, a detailed list is shown and the workflow stops.
+    Resolve the missing tables/views before proceeding (run S02 first).
+
+  -----------------------------------------------------------------------
+  7c. PHASE 2 — SQL FILE EXISTENCE CHECK
+  -----------------------------------------------------------------------
+
+    Each workflow step has a SQL script path stored in the configuration
+    table. The program verifies that every .sql file exists on disk.
+
+    If files are missing:
+      - You are offered the option to copy them from a previous mock.
+      - Enter the source mock (e.g., MOCK12) when prompted.
+      - The program copies the file and replaces all references to the
+        source mock with the current stage value automatically.
+      - If a file cannot be found in the source mock either, it must be
+        provided manually before the workflow can proceed.
+
+  -----------------------------------------------------------------------
+  7d. PHASE 3 — MOCK REFERENCE ANALYSIS
+  -----------------------------------------------------------------------
+
+    The program scans all SQL files for references to mock values that do
+    not match the current stage (e.g., MOCK12 found in a MOCK13PRE script).
+
+    Only EXECUTABLE SQL is scanned — references inside SQL comments
+    (-- single-line and /* */ block comments) are ignored.
+
+    If foreign mock references are found:
+      - Each foreign mock is listed with a count of affected files and
+        occurrences.
+      - For each, you can:
+          * Type the replacement value (e.g., MOCK13PRE) to replace it
+          * Press ENTER to skip (leave it unchanged)
+          * Type R to review all occurrences of that mock before deciding
+
+    REVIEWING REFERENCES ([R] option):
+      When prompted for a replacement, type R and then enter the number
+      of the mock you want to review. The program shows each file path,
+      line number, and the full line of SQL containing the reference.
+      You can then go back and enter the replacement value or skip.
+
+    Confirmed replacements are applied permanently to the SQL files on disk
+    before execution begins. After replacement, the files are re-scanned
+    to confirm no foreign references remain.
+
+  -----------------------------------------------------------------------
+  7e. PHASE 4 — EXECUTE-ONCE GUARD
+  -----------------------------------------------------------------------
+
+    Steps marked EXECUTE_ONCE = 'Y' in the configuration table are checked
+    for a prior successful execution (EXECUTION_STATUS = 'SUCCESS').
+
+    If a step was already executed successfully:
+      - Its action is set to SKIP
+      - It will NOT be executed again
+      - It appears in the final results table as "SKIPPED -- once"
+
+    This protects steps like table creation scripts that must only run
+    once per mock (re-running them would cause SQL errors).
+
+  -----------------------------------------------------------------------
+  7f. PHASE 5 — EXECUTION PLAN REVIEW
+  -----------------------------------------------------------------------
+
+    A table is displayed showing all steps with their planned action:
+
+      RUN  — will be executed
+      SKIP — skipped due to EXECUTE_ONCE guard
+
+    The table shows:
+      # | Step Name | Once | Action
+
+    Summary line shows total active steps and already-skipped count.
+
+    You are asked: "Proceed with workflow execution? (Y/n)"
+    Press ENTER or Y to continue, N to cancel.
+
+  -----------------------------------------------------------------------
+  7g. PHASE 6 — EXECUTING WORKFLOW STEPS
+  -----------------------------------------------------------------------
+
+    Steps are executed sequentially in STEP_ORDER.
+
+    For each step:
+      - A live elapsed timer is shown on screen (updates every second):
+          [>>] [3/19]  FSCM 08b Awards in PRIFAS...   0:47
+      - SQL files are split on GO statements and executed batch by batch.
+        GO statements inside /* */ block comments are correctly ignored.
+      - EXECUTION_STATUS is updated to SUCCESS or FAILED in the DB.
+
+    ON FAILURE:
+      - The error message is displayed.
+      - You are prompted:
+          [C] Continue to next step  |  [A] Abort workflow
+      - [C] marks the step as FAILED and moves to the next step.
+      - [A] marks all remaining steps as SKIPPED and stops execution.
+
+    FINAL SUMMARY:
+      A results table shows every step with its status and duration.
+      Total counts and total workflow time are displayed.
+      A workflow execution log is written (see Section 9).
+
+  -----------------------------------------------------------------------
+  7h. RESET WORKFLOW STATUS
+  -----------------------------------------------------------------------
+
+    Select [R] from the S04 sub-menu to reset the workflow configuration.
+
+    This operation:
+      1. DELETES all existing rows for the current module from the
+         configuration table.
+      2. RE-INSERTS all steps fresh from config\workflow_steps.py,
+         including any new steps or reordered steps.
+      3. All EXECUTION_STATUS values start as NULL (no history).
+
+    USE THIS WHEN:
+      - You want to rerun the workflow from scratch (including execute-once steps)
+      - The workflow step list has been updated in workflow_steps.py and
+        you need the database table to reflect the changes
+      - Steps are stuck in a FAILED state and you want a clean start
+
+    A confirmation prompt (default: No) is shown before any changes are made.
+
+    IMPORTANT: This resets ALL steps including execute-once steps. After
+    resetting, execute-once steps WILL run again on the next workflow execution.
+
+================================================================================
+  8. NOTIFICATION CENTER & LIVE ACTIVITY
+================================================================================
+
+  NOTIFICATION CENTER:
+    After each major operation (S02 load, S04 workflow), a summary line is
+    added to the notification center. This is displayed below the header box
+    on every screen refresh.
+
+    Notification types:
+      [OK]  — completed with no failures
+      [~~]  — completed with one or more failures or warnings
+      [i]   — informational
+
+    Notifications persist for the entire session. They are cleared when the
+    program exits.
+
+  LIVE ACTIVITY:
+    While the S04 workflow is running, the notification header shows a
+    [>>] LIVE ACTIVITY line indicating the current step being executed.
+    Once the workflow completes, this is replaced by the final summary
+    notification.
+
+================================================================================
+  9. LOG FILES
+================================================================================
+
+  All log files are written to the logs\ subfolder of the program directory.
+
+  S02 LOAD LOGS:
+    Location : logs\LoadTimeProcess\
+    Filename : load_{module}_{stage}_{YYYYMMDD_HHMMSS}.log
+    Contents :
+      - Stage, module, date, worker count
+      - Per-table: start time, end time, source file, status, row count, duration
+      - Summary: total / SUCCESS / FAILED / SKIPPED / total time
+
+  S04 WORKFLOW LOGS:
+    Location : logs\WorkflowExecution\
+    Filename : workflow_{module}_{stage}_{YYYYMMDD_HHMMSS}.log
+    Contents :
+      - Stage, module, date
+      - Per-step: start time, end time, status, duration
+      - Per-batch within each step: individual batch execution time
+      - Summary: total steps / SUCCESS / FAILED / SKIPPED / total time
+
+  IMPORT PROGRAM LOGS:
+    Location : logs\
+    Contents : Raw output from the individual .bat import programs.
+               One log file per import program execution.
+
+================================================================================
+  10. CONFIGURATION FILES
+================================================================================
+
+  config\settings.py
+    - DB_CONNECTION_STRING : SQL Server connection details
+    - HCM_FUNCTIONS_PATH   : Path to AskMock() and related functions
+    - PARALLEL_LOAD_WORKERS: Default number of parallel load workers (default: 3)
+
+  config\workflow_steps.py
+    - Defines the ordered list of SQL scripts per module (PPM, etc.)
+    - Each step has: step_order, step_name, script_path, execute_once, description
+    - Use {stage} as a placeholder in script_path — it is replaced at runtime
+    - This file is the source of truth; use [R] Reset in S04 to sync the DB table
+
+  config\workflow_validations.py
+    - Defines per-module pre-execution validation requirements
+    - 'tables' : list of table names that must exist and have data
+    - 'views'  : list of view names that must exist
+    - 'import_tables_from_plan' : if True, also checks all LOAD_REQUIRED tables
+      from SETUP_CONVERSION_PLAN_{stage} for the module
+    - Use {stage} in names — replaced at runtime with the active stage
+
+================================================================================
+  11. ADDING A NEW MODULE
+================================================================================
+
+  To add a new module (e.g., GL):
+
+  Step 1 — workflow_steps.py
+    Add a new key to WORKFLOW_STEPS:
+      'GL': [
+          {
+              'step_order':  1,
+              'step_name':   'My Step Name',
+              'script_path': r'D:\...\{stage}\...\MyScript.sql',
+              'execute_once': 'N',
+              'description': 'Description of what this step does',
+          },
+          ...
+      ]
+
+  Step 2 — workflow_validations.py
+    Add a new key to WORKFLOW_VALIDATIONS:
+      'GL': {
+          'tables': ['MY_TABLE_{stage}', ...],
+          'views':  ['MY_VIEW_{stage}_VW', ...],
+          'import_tables_from_plan': True,
+      }
+
+  Step 3 — Database
+    Ensure SETUP_CONVERSION_PLAN_{stage} has rows for the new module.
+    The workflow configuration table will be auto-created and seeded
+    the first time S04 is launched for that module.
+
+================================================================================
+  12. TROUBLESHOOTING
+================================================================================
+
+  PROGRAM WON'T START — "Cannot import HCM_functions"
+    Verify that HCM_FUNCTIONS_PATH in config\settings.py points to the
+    correct folder containing HCM_functions.py (or the compiled equivalent).
+
+  DATABASE CONNECTION FAILED
+    - Confirm you are on the correct network / VPN
+    - Verify the server 10.0.151.32 is reachable (ping test)
+    - Confirm your Windows account has access to Hacienda_ERP
+
+  S02 — FILE NOT FOUND
+    - Check that the source folder path in STAGE.FILELOCATION_{Pillar} is correct
+    - Verify the file exists in that folder and follows the naming convention:
+        {SourceFileName prefix}_YYYYMMDD_HHMM.csv
+    - For PRE mocks: files must be named with the PREVIOUS mock's prefix
+
+  S02 — FAILED (empty after load)
+    The import program ran successfully (exit code 0) but the table has 0 rows.
+    Check the import program's log file in logs\ for details.
+
+  S04 — PHASE 1 CHECK FAILS
+    A required table or view is missing or empty. Options:
+    - Run S02 to load the missing staging tables
+    - Verify the table name in config\workflow_validations.py is correct
+    - Confirm the view was created by a prior workflow step
+
+  S04 — SQL ERROR "Missing end comment mark '*/' "
+    A SQL batch was split incorrectly. This should be fixed automatically
+    by the GO splitter which respects /* */ block comments.
+    If it persists, inspect the SQL file for unmatched /* markers.
+
+  S04 — FOREIGN MOCK REFERENCES AFTER REPLACEMENT
+    After applying replacements in Phase 3, foreign references remain.
+    This can happen if a script was partially replaced. Use [R] to review
+    the remaining references and apply a second replacement pass.
+
+  S04 — STEP STUCK / EXECUTE_ONCE NOT RUNNING
+    Use [R] Reset in the S04 sub-menu to clear execution status and
+    re-seed the workflow table from config. This allows execute-once
+    steps to run again.
+
+  GARBLED OUTPUT ON SCREEN
+    The program uses ANSI color codes. If your terminal does not support
+    ANSI, run from Windows Terminal or configure your console accordingly.
+
+================================================================================
+  END OF USER GUIDE
+================================================================================
